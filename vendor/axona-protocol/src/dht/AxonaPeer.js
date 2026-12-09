@@ -44,7 +44,7 @@ import { Subscription }   from './Subscription.js';
 import { clz264, toHex, fromHex, isHexId, extractS2Prefix, asId, BAD_ID_CODE } from '../utils/hexid.js';
 import { buildPresenceRecord, verifyPresenceRecord } from './presence.js';
 import { AttemptGuard, DeficitBackoff, identitySuffix } from './attemptGuard.js';
-import { BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, BridgeReturnPlan, RecentAttempts, chooseExploratory, ReturnStats } from '../bridgeReturn.js';
+import { BRIDGE_RETURN_DEFAULTS, drawPhase, nextTickAt, BridgeReturnPlan, RecentAttempts, chooseExploratory, ReturnStats, keepsBridge } from '../bridgeReturn.js';
 import { resolveTopic, deriveTopicId, deriveTopicIdBig } from '../pubsub/post.js';
 
 /**
@@ -57,7 +57,8 @@ export const ANONYMOUS = Symbol.for('axona.publish.anonymous');
 import { buildEnvelope }  from '../pubsub/envelope.js';
 import { buildKill }      from '../pubsub/kill.js';
 import { buildTouch }     from '../pubsub/touch.js';
-import { AxonaManager, MAX_PUBLISH_BYTES, MAX_RELIABLE_PUBLISH_BYTES } from '../pubsub/AxonaManager.js';
+import { AxonaManager, MAX_PUBLISH_BYTES } from '../pubsub/AxonaManager.js';
+import { wireBodyBytes, WIRE_BODY_MAX, WIRE_FRAME_CEILING, WIRE_FRAME_RESERVE } from '../transport/wire.js';
 import { metricTopic, isMetricTopicName, dataTopicIdOf } from '../pubsub/metrics.js';
 import { authorClassTopic, buildAuthorClass, verifyAuthorClass } from '../pubsub/authorClass.js';
 import { AxonaError, PublishError, SubscribeError, KillError, TouchError, PullError, MetricsError, ErrorCodes } from '../errors.js';
@@ -366,11 +367,24 @@ export class AxonaPeer extends DHT {
     //                   slot is kept without it; with no free slot and no
     //                   `decide` it is released (5.6).
     //   now, rnd, phaseMs — injected by fences
+    // 4.168.0 EVERY NODE CHECKS IN (David 2026-12-08: "All nodes should
+    // participate in checking in regularly"). Until now only a caller that
+    // passed `bridgeReturn` returned to a bridge, and only the relay did: a
+    // browser tab, the portal and every app built on connect() never did. A
+    // node whose transport names its first bridge and can run a return session
+    // is now armed with that bridge as its one address. `bridgeReturn: false`
+    // turns it off. A transport with no bridge (the simulator, mesh-only) is
+    // not armed, as before.
+    if (bridgeReturn === undefined || bridgeReturn === null) {
+      let u = null; try { u = transport?.bridgeUrl ?? null; } catch { u = null; }
+      if (typeof u === 'string' && /^wss?:\/\/[^\s]+$/.test(u) && typeof transport?.bridgeReturn === 'function') bridgeReturn = { firstBridgeUrl: u };
+    }
     this._brCfg = (bridgeReturn && typeof bridgeReturn === 'object') ? {
       periodMs:    bridgeReturn.periodMs    ?? BRIDGE_RETURN_DEFAULTS.periodMs,
       sessionMs:   bridgeReturn.sessionMs   ?? BRIDGE_RETURN_DEFAULTS.sessionMs,
       trialBindMs: bridgeReturn.trialBindMs ?? 30_000,
       maxCandidates: bridgeReturn.maxCandidates ?? BRIDGE_RETURN_DEFAULTS.maxCandidates,
+      keepOneIn:   bridgeReturn.keepOneIn   ?? BRIDGE_RETURN_DEFAULTS.keepOneIn,   // 4.166.0: the standing bridge (bridgeReturn.js keepsBridge)
       reserve:     bridgeReturn.reserve     ?? 2,
       decide:      typeof bridgeReturn.decide === 'function' ? bridgeReturn.decide : null,
       now:         typeof bridgeReturn.now === 'function' ? bridgeReturn.now : () => Date.now(),
@@ -382,12 +396,15 @@ export class AxonaPeer extends DHT {
       for (const k of ['periodMs', 'sessionMs', 'trialBindMs']) if (!(Number.isSafeInteger(c[k]) && c[k] > 0)) throw new TypeError(`AxonaPeer: bridgeReturn.${k} must be a positive integer`);
       if (!(Number.isSafeInteger(c.reserve) && c.reserve >= 0 && c.reserve <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.reserve must be an integer in 0..8');
       if (!(Number.isSafeInteger(c.maxCandidates) && c.maxCandidates >= 1 && c.maxCandidates <= 8)) throw new TypeError('AxonaPeer: bridgeReturn.maxCandidates must be an integer in 1..8');
+      if (!(Number.isSafeInteger(c.keepOneIn) && c.keepOneIn >= 0 && c.keepOneIn <= 4096)) throw new TypeError('AxonaPeer: bridgeReturn.keepOneIn must be an integer in 0..4096');
     }
     /** Seeds are validated here: a seed that is not an address refuses construction. */
     this._brPlan = this._brCfg ? new BridgeReturnPlan({ seeds: bridgeReturn.seeds ?? [], firstBridgeUrl: bridgeReturn.firstBridgeUrl ?? null, periodMs: this._brCfg.periodMs }) : null;
     this._brRecent = this._brCfg ? new RecentAttempts() : null;
     this._brStats  = this._brCfg ? new ReturnStats() : null;
     this._brTrial = null; this._brRunning = false; this._brTimer = null; this._brStopped = false;
+    this._brStanding = new Set();   // 4.166.0: bridges this node keeps after a return (keepsBridge)
+    this._brUrlId = new Map();      // 4.167.0: bridge address -> the node id it last answered with
     this._brOrigin = null; this._brPhase = null;
     /** candidate hex → { via: bigint, exp } — the bridge that named it carries the offer (v0.1 item 3, this one case). */
     this._brVia = new Map();
@@ -537,7 +554,11 @@ export class AxonaPeer extends DHT {
     // path → default the per-publish limit to the WebRTC-interop floor (16 KiB),
     // never above the absolute ingress cap. Override only for controlled,
     // known-homogeneous deployments (e.g. node-only relay fleets).
-    this._maxPublishBytes = Math.min(maxPublishBytes ?? MAX_RELIABLE_PUBLISH_BYTES, MAX_PUBLISH_BYTES);
+    // 4.164.0: the publish limit is the FRAME (wire.js WIRE_FRAME_CEILING), checked
+    // in peer.pub. `maxPublishBytes` is now only an app's own TIGHTER cap on the
+    // envelope's length; unset means no cap beyond the frame. It cannot raise
+    // the frame limit.
+    this._maxPublishBytes = maxPublishBytes == null ? null : Math.min(maxPublishBytes, MAX_PUBLISH_BYTES);
 
     // Phase 5d (kernel cleanup): engine is optional now.  A peer can
     // be constructed against:
@@ -2242,7 +2263,7 @@ export class AxonaPeer extends DHT {
     this._brRunning = true;
     try {
       const t0 = c.now();
-      const order = this._brPlan.pick(t0, c.rnd);
+      const order = this._brPlan.pick(t0, c.rnd, { held: (u) => this._brHoldsUrl(u) });   // 4.167.0: a lost bridge first
       if (order.length === 0) { S.end('no-address'); this._emitLog?.('info', 'bridge-return', { outcome: 'no-address' }); return 'no-address'; }
       let res = null, url = null;
       for (let i = 0; i < order.length; i++) {
@@ -2266,6 +2287,17 @@ export class AxonaPeer extends DHT {
   }
 
   /**
+   * 4.167.0: does this node hold the bridge at `url` now? The first bridge is
+   * known by the transport's id for it; any other by the id it answered with
+   * at an earlier return. An address never dialled is not held.
+   */
+  _brHoldsUrl(url) {
+    const node = this._node; let id = this._brUrlId.get(url) ?? null;
+    if (id === null && url === this._brPlan?.firstBridgeUrl) { try { const b = node.transport?.bridgeNodeIdBig; id = (b != null) ? asId(b) : null; } catch { id = null; } }
+    return id !== null && node.synaptome.has(id);
+  }
+
+  /**
    * The trial of ONE exploratory name (5.6). The candidate is dialled past
    * the fill's ceiling, into a reserved slot, with its offer carried by the
    * bridge that named it. When it binds it is HELD, not admitted: no
@@ -2275,16 +2307,31 @@ export class AxonaPeer extends DHT {
     const c = this._brCfg; const S = this._brStats; const node = this._node; const t = node.transport;
     const bridgeId = typeof res.bridgeId === 'bigint' ? res.bridgeId : null;
     const trial = { url, bridgeId, opened: res.outcome === 'bound', cand: null, done: false, onBound: null };
+    if (bridgeId !== null) this._brUrlId.set(url, bridgeId);   // 4.167.0: which bridge answers at this address
     this._brTrial = trial;
     const finish = (outcome) => {
       trial.done = true;
       if (trial.cand !== null) this._brVia.delete(toHex(trial.cand).toLowerCase());
-      // The channel to the bridge was opened for this return and is given
-      // back with it; a channel this node already held is not touched.
-      if (trial.opened && bridgeId !== null) this._brRelease(bridgeId);
+      // The channel to the bridge was opened for this return. 4.166.0: a
+      // KEEPER of this bridge keeps it as a standing peer, so the bridge
+      // always holds meshed nodes and can carry an offer into the mesh; every
+      // other node gives it back, as before. A channel this node already held
+      // is not touched. A keeper whose bridge is no longer in its table (the
+      // channel died inside the trial) keeps nothing.
+      let kept = false;
+      if (trial.opened && bridgeId !== null) {
+        // 4.167.0: a return with no name to try ends in the same step its
+        // channel binds, before the bridge's table entry is written. The
+        // channel is what is kept; the entry follows. (4.166.0 asked for the
+        // entry and gave the bridge back in 4 of 11 first returns on testnet.)
+        const up = (b) => { try { return node.synaptome.has(b) || t.isConnected?.(b) === true; } catch { return node.synaptome.has(b); } };
+        for (const b of [...this._brStanding]) if (!up(b)) this._brStanding.delete(b);   // a bridge that left
+        if (keepsBridge(node.id, bridgeId, c.keepOneIn) && up(bridgeId)) { this._brStanding.add(bridgeId); kept = true; }
+        else this._brRelease(bridgeId);
+      }
       if (this._brTrial === trial) this._brTrial = null;
       S.end(outcome);
-      this._emitLog?.('info', 'bridge-return', { outcome, url, session: res.outcome, sample: Array.isArray(res.sample) ? res.sample.length : 0, cand: trial.cand !== null ? toHex(trial.cand).slice(0, 10) : null });
+      this._emitLog?.('info', 'bridge-return', { outcome, url, session: res.outcome, sample: Array.isArray(res.sample) ? res.sample.length : 0, cand: trial.cand !== null ? toHex(trial.cand).slice(0, 10) : null, kept });
       return outcome;
     };
     let bridgeUp = false;
@@ -2377,6 +2424,7 @@ export class AxonaPeer extends DHT {
     if (!this._brCfg) return null;
     const now = this._brCfg.now();
     return { armed: this._bridgeReturnArmed(), running: this._brRunning, reserve: this._brCfg.reserve, periodMs: this._brCfg.periodMs, phaseMs: this._brPhase,
+             keepOneIn: this._brCfg.keepOneIn, standing: [...this._brStanding].filter((b) => this._node.synaptome.has(b)).length,
              fillCap: this._fillCap(), plan: this._brPlan.snapshot(now), stats: this._brStats.snapshot(), recent: this._brRecent.size };
   }
 
@@ -3994,7 +4042,8 @@ export class AxonaPeer extends DHT {
     for (const e of entries) {
       const near = nearKeys.has(e.key);
       const band = (counts.get(groupOf(e.big)) ?? 0) <= cfg.sparseFloor;
-      const service = (bridge !== null && e.big === bridge) || (returnBridge !== null && e.big === returnBridge);
+      const service = (bridge !== null && e.big === bridge) || (returnBridge !== null && e.big === returnBridge)
+        || this._brStanding.has(e.big);   // 4.166.0: a standing bridge is on service duty while it is held
       let duty = false;
       if (am && typeof am.obligationsOf === 'function') {
         try { duty = am.obligationsOf(toHex(e.big).toLowerCase()).length > 0; } catch { duty = true; }   // cannot say → held
@@ -4496,10 +4545,25 @@ export class AxonaPeer extends DHT {
         `peer.pub: message is not JSON-serializable (${cause.message})`,
         { cause, context: { topic: desc.name } });
     }
-    if (json.length > this._maxPublishBytes) {
+    // 4.164.0 THE FRAME IS THE LIMIT. The envelope rides inside a routed frame
+    // as a JSON string value, so its quotes and backslashes are escaped again
+    // and non-Latin text costs up to three bytes a unit. Measure what it will
+    // cost on the wire, in UTF-8 bytes, and keep WIRE_FRAME_RESERVE for the
+    // frame's own fields. Before 4.164.0 this compared `json.length` with 15 KiB:
+    // a count of 16-bit units taken BEFORE the nesting, which let a legal publish
+    // leave at about twice its checked size.
+    const bodyBytes = wireBodyBytes(json);
+    if (bodyBytes > WIRE_BODY_MAX) {
       throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
-        `peer.pub: enveloped message ${json.length}B exceeds the reliable-delivery limit ${this._maxPublishBytes}B ` +
-        `(WebRTC-interoperable floor). Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        `peer.pub: this message costs ${bodyBytes} bytes inside a frame; the limit is ${WIRE_BODY_MAX} ` +
+        `(a ${WIRE_FRAME_CEILING}-byte frame on the wire, less ${WIRE_FRAME_RESERVE} for routing fields). ` +
+        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
+        { context: { topic: desc.name, size: json.length, bodyBytes, max: WIRE_BODY_MAX, frameCeiling: WIRE_FRAME_CEILING } });
+    }
+    if (this._maxPublishBytes != null && json.length > this._maxPublishBytes) {
+      throw new PublishError(ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE,
+        `peer.pub: enveloped message ${json.length}B exceeds this app's own limit ${this._maxPublishBytes}B (maxPublishBytes). ` +
+        `Chunk large payloads with @axona/protocol/std/chunk (publishChunkedBytes).`,
         { context: { topic: desc.name, size: json.length, max: this._maxPublishBytes } });
     }
 
